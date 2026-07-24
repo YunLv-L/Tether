@@ -7,10 +7,9 @@ public partial class App : Application
 {
     private void Application_Startup(object sender, StartupEventArgs e)
     {
-        // 默认深色主题
         var paletteHelper = new PaletteHelper();
         var theme = paletteHelper.GetTheme();
-        theme.SetBaseTheme(Theme.Dark);
+        theme.SetBaseTheme(BaseTheme.Dark);
         paletteHelper.SetTheme(theme);
     }
 }
