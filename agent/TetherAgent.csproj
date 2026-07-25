@@ -6,8 +6,7 @@
     <Nullable>enable</Nullable>
     <UseWPF>true</UseWPF>
     <SelfContained>true</SelfContained>
-    <UseWindowsForms>true</UseWindowsForms>
-    <ApplicationIcon>app.ico</ApplicationIcon>
+    <!--  <ApplicationIcon>app.ico</ApplicationIcon> -->
     <AssemblyTitle>Tether Agent</AssemblyTitle>
     <AssemblyDescription>PC 端被控程序 - WPF MD3</AssemblyDescription>
     <AssemblyVersion>1.0.0.0</AssemblyVersion>
@@ -15,13 +14,20 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="MaterialDesignThemes" Version="5.1.0" />
-    <PackageReference Include="MaterialDesignColors" Version="3.1.0" />
+    <PackageReference Include="MaterialDesignThemes" Version="5.3.2" />
+    <PackageReference Include="MaterialDesignColors" Version="5.3.2" />
     <PackageReference Include="System.Drawing.Common" Version="8.0.0" />
+    <Reference Include="System.Windows.Forms" />
   </ItemGroup>
 
   <ItemGroup>
-    <Resource Include="app.ico" />
+    <!-- 确保 build 文件夹及其内容在发布时被复制 -->
+    <None Include="build\**\*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
   </ItemGroup>
+
+  <!-- 导入 MaterialDesignThemes 的 MSBuild 逻辑，确保字体和资源被正确嵌入 -->
+  <Import Project="build\MaterialDesignThemes.targets" />
 
 </Project>
