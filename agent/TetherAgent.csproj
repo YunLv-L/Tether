@@ -5,12 +5,22 @@
     <TargetFramework>net8.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
     <UseWPF>true</UseWPF>
-    <SelfContained>true</SelfContained>
-    <!-- <ApplicationIcon>app.ico</ApplicationIcon> -->
+    <!-- 改为 false，使用系统安装的 .NET 运行时 -->
+    <SelfContained>false</SelfContained>
+    <!-- 应用图标 -->
+    <ApplicationIcon>app.ico</ApplicationIcon>
     <AssemblyTitle>Tether Agent</AssemblyTitle>
     <AssemblyDescription>PC 端被控程序 - WPF MD3</AssemblyDescription>
     <AssemblyVersion>1.0.0.0</AssemblyVersion>
     <FileVersion>1.0.0.0</FileVersion>
+    <!-- 指定运行时标识符，确保在 Windows 上运行 -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <!-- 启用 PublishSingleFile，便于分发（仅打包 exe，运行时由系统提供） -->
+    <PublishSingleFile>true</PublishSingleFile>
+    <!-- 发布时去除不必要的文件，减小体积 -->
+    <PublishTrimmed>false</PublishTrimmed>
+    <!-- 启用 AOT 编译优化（可选，可提升启动速度） -->
+    <PublishAot>false</PublishAot>
   </PropertyGroup>
 
   <ItemGroup>
