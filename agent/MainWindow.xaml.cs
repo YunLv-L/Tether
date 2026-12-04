@@ -2,6 +2,7 @@ using System;
 using System.Collections.ObjectModel;
 using System.Linq;
 using System.Windows;
+using System.Windows.Media;
 using TetherAgent.Models;
 using TetherAgent.Services;
 using WinForms = System.Windows.Forms;
@@ -109,9 +110,16 @@ public partial class MainWindow : Window
         }
 
         OnlineCountText.Text = $"{_identity.OnlineCount} 台在线";
-        StatusText.Text = _identity.OnlineCount > 0
+        bool online = _identity.OnlineCount > 0;
+        StatusText.Text = online
             ? $"已连接 {_identity.OnlineCount} 台设备"
             : "服务运行中，等待手机连接";
+        StatusText.Foreground = online
+            ? (Brush)FindResource("SuccessBrush")
+            : (Brush)FindResource("WarningBrush");
+        EmptyStateText.Visibility = _devices.Count == 0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
     }
 
     // ================================================================
