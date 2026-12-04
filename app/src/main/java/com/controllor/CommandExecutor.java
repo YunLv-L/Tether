@@ -65,7 +65,10 @@ public class CommandExecutor {
             while ((line = reader.readLine()) != null) {
                 output.append(line).append("\n");
             }
-            process.waitFor();
+            if (!process.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) {
+                process.destroy();
+                Log.w(TAG, "降级命令超时: " + command);
+            }
             reader.close();
             return output.toString().trim();
         } catch (Exception e) {

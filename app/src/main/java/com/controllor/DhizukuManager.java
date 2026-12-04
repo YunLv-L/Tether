@@ -9,110 +9,105 @@ import com.rosan.dhizuku.api.DhizukuRemoteProcess;
 import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
 
+/**
+ * Dhizuku 执行通道（设备所有者模式）。
+ *
+ * 注意：stdout / stderr 必须并发读取，否则管道缓冲写满后会阻塞子进程并触发超时。
+ */
 public class DhizukuManager {
     private static final String TAG = "DhizukuManager";
+    private static final long TIMEOUT_SECONDS = 5;
 
     private static boolean isAvailable = false;
     private static boolean isPermissionGranted = false;
-    private static Context appContext;
 
-    /**
-     * 初始化 Dhizuku
-     */
     public static boolean init(Context context) {
-        appContext = context.getApplicationContext();
         try {
-            isAvailable = Dhizuku.init(appContext);
-            if (isAvailable) {
-                isPermissionGranted = Dhizuku.isPermissionGranted();
-                Log.d(TAG, "✅ Dhizuku 可用, 权限: " + isPermissionGranted);
-            } else {
-                Log.d(TAG, "❌ Dhizuku 不可用");
-            }
+            isAvailable = Dhizuku.init(context.getApplicationContext());
+            isPermissionGranted = isAvailable && Dhizuku.isPermissionGranted();
+            Log.d(TAG, "Dhizuku 可用=" + isAvailable + "，权限=" + isPermissionGranted);
             return isAvailable;
-        } catch (Exception e) {
-            Log.e(TAG, "Dhizuku 初始化异常", e);
+        } catch (Throwable e) {
+            Log.w(TAG, "Dhizuku 初始化失败（未安装或被禁用）: " + e.getMessage());
             isAvailable = false;
             isPermissionGranted = false;
             return false;
         }
     }
 
-    /**
-     * 检查 Dhizuku 是否可用
-     */
     public static boolean isAvailable() {
         return isAvailable;
     }
 
-    /**
-     * 检查 Dhizuku 权限是否已授权
-     */
     public static boolean isPermissionGranted() {
         return isAvailable && isPermissionGranted;
     }
 
-    /**
-     * 通过 Dhizuku 执行 shell 命令
-     */
     public static String executeCommand(String command) {
         if (!isPermissionGranted()) {
             Log.w(TAG, "Dhizuku 不可用或未授权");
             return "";
         }
+        if (command == null || command.isEmpty()) return "";
 
+        DhizukuRemoteProcess process = null;
         try {
-            Log.d(TAG, "📨 Dhizuku 执行: " + command);
+            process = Dhizuku.newProcess(new String[]{"sh", "-c", command}, null, null);
 
-            String[] cmdArray = new String[]{"sh", "-c", command};
-            DhizukuRemoteProcess process = Dhizuku.newProcess(cmdArray, null, null);
+            final InputStream stdout = process.getInputStream();
+            final InputStream stderr = process.getErrorStream();
+            final StringBuilder out = new StringBuilder();
+            final StringBuilder err = new StringBuilder();
 
-            // 读取 stdout
-            InputStream inputStream = process.getInputStream();
-            BufferedReader reader = new BufferedReader(new InputStreamReader(inputStream));
-            StringBuilder output = new StringBuilder();
-            String line;
-            while ((line = reader.readLine()) != null) {
-                output.append(line).append("\n");
-            }
+            Thread outReader = new Thread(() -> readInto(stdout, out), "dhizuku-out");
+            Thread errReader = new Thread(() -> readInto(stderr, err), "dhizuku-err");
+            outReader.start();
+            errReader.start();
 
-            // 读取 stderr
-            InputStream errorStream = process.getErrorStream();
-            BufferedReader errorReader = new BufferedReader(new InputStreamReader(errorStream));
-            StringBuilder errorOutput = new StringBuilder();
-            while ((line = errorReader.readLine()) != null) {
-                errorOutput.append(line).append("\n");
-            }
-
-            // 等待完成（超时 5 秒）
-            boolean finished = process.waitFor(5, TimeUnit.SECONDS);
+            boolean finished = process.waitFor(TIMEOUT_SECONDS, TimeUnit.SECONDS);
             if (!finished) {
                 process.destroy();
-                Log.w(TAG, "Dhizuku 执行超时");
-                return output.toString().trim();
+                Log.w(TAG, "Dhizuku 执行超时: " + command);
             }
+            outReader.join(500);
+            errReader.join(500);
 
-            int exitCode = process.exitValue();
-            if (exitCode != 0 && errorOutput.length() > 0) {
-                Log.w(TAG, "Dhizuku 命令错误: " + errorOutput.toString().trim());
+            if (err.length() > 0) {
+                Log.d(TAG, "stderr: " + err.toString().trim());
             }
-
-            Log.d(TAG, "✅ Dhizuku 执行完成, 退出码: " + exitCode);
-            return output.toString().trim();
-
-        } catch (Exception e) {
-            Log.e(TAG, "Dhizuku 执行失败", e);
+            return out.toString().trim();
+        } catch (Throwable e) {
+            Log.e(TAG, "Dhizuku 执行失败: " + command, e);
             return "";
+        } finally {
+            if (process != null) {
+                try {
+                    process.destroy();
+                } catch (Exception ignored) {
+                }
+            }
         }
     }
 
-    /**
-     * 获取状态信息
-     */
+    private static void readInto(InputStream input, StringBuilder target) {
+        if (input == null) return;
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(input, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                synchronized (target) {
+                    target.append(line).append('\n');
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     public static String getStatus() {
-        return "Dhizuku: " + (isAvailable ? "✅" : "❌") +
-                " | 权限: " + (isPermissionGranted ? "✅" : "❌");
+        return "Dhizuku: " + (isAvailable ? "可用" : "不可用")
+                + " | 权限: " + (isPermissionGranted ? "已授权" : "未授权");
     }
 }

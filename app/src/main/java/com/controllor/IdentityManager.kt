@@ -3,606 +3,678 @@ package com.tether.controller
 import android.content.Context
 import android.content.SharedPreferences
 import android.net.wifi.WifiManager
+import android.os.Build
+import android.provider.Settings
+import android.util.Base64
 import android.util.Log
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import java.net.*
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.BufferedWriter
+import java.io.IOException
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.security.MessageDigest
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * IdentityManager - 稳定版
- * 设计原则：
- * 1. PC 为唯一主动方（TCP 发起者），Android 为被动响应方
- * 2. UDP 广播采用“回复模式”：收到 PC 广播后单播回复 ACK
- * 3. 已验证设备持久化（SharedPreferences），重启后自动恢复
- * 4. 静默自动重连（从信任列表发起）
+ * 设备身份与链路管理。
+ *
+ * 设计要点：
+ * 1. PC 为主动方：PC 广播 -> 手机 ACK -> PC 反向 TCP 握手（手机只做被动监听）。
+ * 2. 握手完成后 TCP 连接常驻，双向 PING/PONG 保活，掉线自动标记离线。
+ * 3. 已验证设备以 JSON 持久化，重启后可直接重连。
+ * 4. start/stop 可重复调用，stop 会真正关闭 socket 并释放端口。
  */
 class IdentityManager(private val context: Context) {
 
     companion object {
         private const val TAG = "IdentityManager"
-        private const val UDP_PORT = 5555
-        private const val TCP_PORT = 5556
-        private const val CACHE_TTL_MS = 60000L
-        private const val BROADCAST_INTERVAL_MS = 15000L
-        private const val HANDSHAKE_TIMEOUT_MS = 5000L
-        private const val HEARTBEAT_INTERVAL_MS = 10000L
         private const val PREF_NAME = "tether_identity"
-        private const val KEY_VERIFIED_DEVICES = "verified_devices"
+        private const val KEY_VERIFIED = "verified_devices_v2"
+
+        private const val HANDSHAKE_TIMEOUT_MS = 8_000
+        private const val SOCKET_READ_TIMEOUT_MS = 45_000
     }
 
-    // ===== 状态流 =====
+    // ===== 对外状态 =====
     private val _peers = MutableStateFlow<List<PeerInfo>>(emptyList())
     val peers: StateFlow<List<PeerInfo>> = _peers
 
     private val _verifiedPeers = MutableStateFlow<List<PeerInfo>>(emptyList())
     val verifiedPeers: StateFlow<List<PeerInfo>> = _verifiedPeers
 
-    // ===== 缓存 =====
+    private val _running = MutableStateFlow(false)
+    val isRunning: StateFlow<Boolean> = _running
+
+    // ===== 内部状态 =====
     private val cache = ConcurrentHashMap<String, CachedPeer>()
     private val verified = ConcurrentHashMap<String, VerifiedPeer>()
+    private val sessions = ConcurrentHashMap<String, Session>()
 
-    // ===== 协程 =====
-    private var isRunning = false
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private var serverJob: Job? = null
-    private var broadcastJob: Job? = null
-    private var heartbeatJob: Job? = null
-    private var tcpServerJob: Job? = null
-    private var reconnectJob: Job? = null
+    @Volatile
+    private var scope: CoroutineScope? = null
 
-    // ===== 本机信息 =====
-    private val machineCode: String by lazy { generateMachineCode() }
-    private val deviceName: String by lazy { android.os.Build.MODEL }
-    private lateinit var prefs: SharedPreferences
+    @Volatile
+    private var udpSocket: DatagramSocket? = null
 
-    // ===== 初始化 =====
+    @Volatile
+    private var serverSocket: ServerSocket? = null
+
+    private var jobs = mutableListOf<Job>()
+
+    private val prefs: SharedPreferences by lazy {
+        context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+    }
+
+    val machineCode: String by lazy { buildMachineCode() }
+    val deviceName: String by lazy { Build.MODEL.ifBlank { "Android" } }
+
+    // ================================================================
+    //  生命周期
+    // ================================================================
+    @Synchronized
     fun start() {
-        if (isRunning) return
-        isRunning = true
-
-        prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        if (_running.value) return
+        _running.value = true
         loadVerifiedDevices()
 
-        Log.d(TAG, "🚀 IdentityManager 启动, MachineCode: $machineCode")
-
-        serverJob = scope.launch { udpServerLoop() }
-        broadcastJob = scope.launch { udpBroadcastLoop() }
-        heartbeatJob = scope.launch { heartbeatLoop() }
-        tcpServerJob = scope.launch { tcpServerLoop() }
-        reconnectJob = scope.launch { autoReconnectLoop() }
-
-        updatePeers()
+        val s = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        scope = s
+        jobs = mutableListOf(
+            s.launch { udpServerLoop() },
+            s.launch { tcpServerLoop() },
+            s.launch { heartbeatLoop() }
+        )
+        Log.d(TAG, "启动，machineCode=$machineCode，已信任设备 ${verified.size} 台")
+        publish()
     }
 
+    @Synchronized
     fun stop() {
-        isRunning = false
-        scope.cancel()
-        Log.d(TAG, "🛑 IdentityManager 停止")
+        if (!_running.value) return
+        _running.value = false
+        jobs.forEach { it.cancel() }
+        jobs.clear()
+        sessions.values.forEach { closeQuietly(it.socket) }
+        sessions.clear()
+        verified.values.forEach { it.isOnline = false }
+        try {
+            udpSocket?.close()
+        } catch (_: Exception) {
+        }
+        udpSocket = null
+        try {
+            serverSocket?.close()
+        } catch (_: Exception) {
+        }
+        serverSocket = null
+        scope?.cancel()
+        scope = null
+        publish()
+        Log.d(TAG, "已停止")
     }
 
     // ================================================================
-    //  1. UDP 服务器（被动接收 PC 广播 → 回复 ACK）
+    //  UDP：接收 PC 广播并单播 ACK
     // ================================================================
-    private suspend fun udpServerLoop() = withContext(Dispatchers.IO) {
+    private suspend fun udpServerLoop() {
         var socket: DatagramSocket? = null
         try {
-            socket = DatagramSocket(UDP_PORT).apply {
-                broadcast = true
+            socket = DatagramSocket(null).apply {
                 reuseAddress = true
-                soTimeout = 1000
+                broadcast = true
             }
+            socket.bind(InetSocketAddress(Protocol.UDP_PORT))
+            socket.soTimeout = 2000
+            udpSocket = socket
+            Log.d(TAG, "UDP 监听 ${Protocol.UDP_PORT}")
+
             val buffer = ByteArray(2048)
-            val packet = DatagramPacket(buffer, buffer.size)
-
-            Log.d(TAG, "📡 UDP 服务器启动 (端口 $UDP_PORT)")
-
-            while (isRunning) {
+            while (_running.value) {
+                val packet = DatagramPacket(buffer, buffer.size)
                 try {
                     socket.receive(packet)
-                    val data = String(packet.data, 0, packet.length)
-                    val ip = packet.address.hostAddress ?: continue
+                    val ip = packet.address?.hostAddress ?: continue
+                    if (Protocol.isLoopback(ip)) continue
+                    val text = String(packet.data, 0, packet.length, Charsets.UTF_8).trim()
+                    if (!text.startsWith("TETHER_AGENT|")) continue
 
-                    if (isLoopback(ip)) continue
-                    if (!data.startsWith("TETHER_AGENT|")) continue
+                    val identity = parseIdentity(text, ip) ?: continue
+                    if (identity.machineCode == machineCode) continue
 
-                    val identity = IdentityPacket.parse(data, ip) ?: continue
+                    cache[identity.machineCode] = CachedPeer(identity, System.currentTimeMillis())
+                    sendAck(identity, ip)
 
-                    // ✅ 存入缓存
-                    cache[identity.machineCode] = CachedPeer(identity, System.currentTimeMillis(), false)
-
-                    // ✅ 单播回复 ACK（告知 PC：我收到了，我的 IP 和设备码）
-                    sendUdpAck(identity.ip, identity.machineCode)
-
-                    Log.d(TAG, "📡 收到 PC 广播: ${identity.deviceName} (${identity.ip})，已回复 ACK")
-
-                    // 如果已存在但离线，尝试重连
-                    verified[identity.machineCode]?.let { peer ->
-                        if (!peer.isOnline) {
-                            Log.d(TAG, "🔄 设备重新上线: ${peer.deviceName}")
-                            peer.isOnline = true
-                            peer.lastSeen = System.currentTimeMillis()
-                            updatePeers()
-                        }
+                    // 已经信任过的设备直接触发一次重连
+                    val known = verified[identity.machineCode]
+                    if (known != null) {
+                        known.ip = ip
+                        known.lastSeen = System.currentTimeMillis()
+                        if (!known.isOnline) ensureSession(known)
                     }
-
-                    updatePeers()
-                } catch (e: SocketTimeoutException) {
-                    // 超时继续
-                } catch (e: Exception) {
-                    Log.e(TAG, "UDP 接收异常", e)
+                    publish()
+                } catch (_: SocketTimeoutException) {
+                    // 正常，用于周期性检查退出条件
+                } catch (e: IOException) {
+                    if (_running.value) Log.w(TAG, "UDP 接收失败: ${e.message}")
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "UDP 服务器启动失败", e)
+            Log.e(TAG, "UDP 服务启动失败", e)
         } finally {
-            socket?.close()
+            try {
+                socket?.close()
+            } catch (_: Exception) {
+            }
+            if (udpSocket === socket) udpSocket = null
         }
     }
 
-    // ================================================================
-    //  2. UDP 广播（Android 主动宣告存在）
-    // ================================================================
-    private suspend fun udpBroadcastLoop() = withContext(Dispatchers.IO) {
+    private fun sendAck(identity: IdentityPacket, targetIp: String) {
         try {
-            val socket = DatagramSocket()
-            socket.broadcast = true
-
-            val localIps = getLocalIPs()
-            if (localIps.isEmpty()) {
-                Log.w(TAG, "⚠️ 无可用 IP，广播已禁用")
-                return@withContext
-            }
-
-            Log.d(TAG, "📡 UDP 广播启动 (间隔 ${BROADCAST_INTERVAL_MS}ms)")
-
-            while (isRunning) {
-                try {
-                    val message = "TETHER|$deviceName|${getPrimaryIP()}|$machineCode|${System.currentTimeMillis()}"
-                    val data = message.toByteArray(Charsets.UTF_8)
-
-                    for (ip in localIps) {
-                        try {
-                            val broadcast = getBroadcastAddress(ip) ?: continue
-                            socket.send(DatagramPacket(data, data.size, broadcast, UDP_PORT))
-                        } catch (e: Exception) {
-                            // 单个网卡失败不影响
-                        }
-                    }
-                    Log.d(TAG, "📡 广播身份包 (${localIps.size} 个网段)")
-                } catch (e: Exception) {
-                    Log.e(TAG, "广播异常", e)
-                }
-                delay(BROADCAST_INTERVAL_MS)
+            val payload = "TETHER_ACK|$deviceName|$machineCode|${System.currentTimeMillis()}"
+                .toByteArray(Charsets.UTF_8)
+            DatagramSocket().use { socket ->
+                socket.send(
+                    DatagramPacket(
+                        payload,
+                        payload.size,
+                        InetAddress.getByName(targetIp),
+                        Protocol.UDP_PORT
+                    )
+                )
             }
         } catch (e: Exception) {
-            Log.e(TAG, "UDP 广播失败", e)
+            Log.w(TAG, "发送 ACK 失败: ${e.message}")
         }
     }
 
     // ================================================================
-    //  3. 发送 UDP ACK 回复（单播）
+    //  TCP：接受 PC 握手并保持长连接
     // ================================================================
-    private fun sendUdpAck(targetIp: String, targetMachineCode: String) {
+    private suspend fun tcpServerLoop() {
+        var server: ServerSocket? = null
         try {
-            val socket = DatagramSocket()
-            val message = "TETHER_ACK|$deviceName|$machineCode|${System.currentTimeMillis()}"
-            val data = message.toByteArray(Charsets.UTF_8)
-            val address = InetAddress.getByName(targetIp)
-            socket.send(DatagramPacket(data, data.size, address, UDP_PORT))
-            socket.close()
-            Log.d(TAG, "📤 UDP ACK 已发送 → $targetIp")
-        } catch (e: Exception) {
-            Log.e(TAG, "发送 UDP ACK 失败", e)
-        }
-    }
+            server = ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(Protocol.TCP_PORT))
+            }
+            serverSocket = server
+            Log.d(TAG, "TCP 监听 ${Protocol.TCP_PORT}")
 
-    // ================================================================
-    //  4. TCP 服务器（被动接收 PC 连接）
-    // ================================================================
-    private suspend fun tcpServerLoop() = withContext(Dispatchers.IO) {
-        var serverSocket: ServerSocket? = null
-        try {
-            serverSocket = ServerSocket(TCP_PORT)
-            Log.d(TAG, "🔌 TCP 服务器启动 (端口 $TCP_PORT)")
-
-            while (isRunning) {
-                try {
-                    val socket = serverSocket.accept()
-                    scope.launch { handleTcpConnection(socket) }
+            while (_running.value) {
+                val socket = try {
+                    server.accept()
                 } catch (e: SocketException) {
-                    if (!isRunning) break
-                    Log.e(TAG, "TCP 服务器异常", e)
-                } catch (e: Exception) {
-                    Log.e(TAG, "TCP 连接接受异常", e)
+                    if (!_running.value) break else {
+                        Log.w(TAG, "accept 失败: ${e.message}")
+                        continue
+                    }
                 }
+                scope?.launch { handleConnection(socket) }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "TCP 服务器启动失败", e)
+            Log.e(TAG, "TCP 服务启动失败", e)
         } finally {
-            serverSocket?.close()
-            Log.d(TAG, "TCP 服务器已停止")
+            try {
+                server?.close()
+            } catch (_: Exception) {
+            }
+            if (serverSocket === server) serverSocket = null
         }
     }
 
-    // ================================================================
-    //  5. TCP 连接处理（被动响应，不主动发起）
-    // ================================================================
-    private suspend fun handleTcpConnection(socket: Socket) {
+    private fun handleConnection(socket: Socket) {
+        var session: Session? = null
         try {
-            val input = socket.getInputStream()
-            val output = socket.getOutputStream()
-            val buffer = ByteArray(1024)
+            socket.tcpNoDelay = true
+            socket.soTimeout = HANDSHAKE_TIMEOUT_MS
+            val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+            val writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8))
 
-            val len = input.read(buffer)
-            if (len <= 0) {
-                socket.close()
-                return
-            }
+            val first = reader.readLine()?.trim()
+            if (first.isNullOrEmpty()) return
 
-            val request = String(buffer, 0, len, Charsets.UTF_8).trim()
-            Log.d(TAG, "📨 TCP 收到: $request")
-
-            // ===== 处理 SYN（PC 发起握手） =====
-            if (request.startsWith("SYN|")) {
-                val parts = request.split('|')
-                if (parts.size >= 2) {
-                    val pcMachineCode = parts[1]
-                    val pcName = if (parts.size >= 3) parts[2] else "PC"
-
-                    // ✅ 检查缓存（60s 内收到过 PC 广播）
-                    val cached = cache[pcMachineCode]
-                    if (cached != null) {
-                        // 发送 SYN-ACK
-                        val synAck = "SYN-ACK|$pcMachineCode|${System.currentTimeMillis()}\n"
-                        output.write(synAck.toByteArray(Charsets.UTF_8))
-                        output.flush()
-                        Log.d(TAG, "✅ SYN-ACK 已发送 → $pcMachineCode")
-
-                        // 等待 ACK
-                        socket.soTimeout = HANDSHAKE_TIMEOUT_MS.toInt()
-                        try {
-                            val len2 = input.read(buffer)
-                            if (len2 > 0) {
-                                val ack = String(buffer, 0, len2, Charsets.UTF_8).trim()
-                                if (ack.startsWith("ACK|")) {
-                                    val ackParts = ack.split('|')
-                                    if (ackParts.size >= 2 && ackParts[1] == machineCode) {
-                                        // ✅ 三次握手完成！
-                                        val peer = VerifiedPeer(
-                                            machineCode = pcMachineCode,
-                                            ip = socket.inetAddress.hostAddress ?: "",
-                                            deviceName = pcName,
-                                            verifiedAt = System.currentTimeMillis(),
-                                            lastSeen = System.currentTimeMillis(),
-                                            isOnline = true,
-                                            socket = socket
-                                        )
-                                        verified[pcMachineCode] = peer
-                                        cache.remove(pcMachineCode)
-                                        saveVerifiedDevices()
-
-                                        // 发送 CONNECTED
-                                        val connected = "CONNECTED|$deviceName|$machineCode\n"
-                                        output.write(connected.toByteArray(Charsets.UTF_8))
-                                        output.flush()
-
-                                        Log.d(TAG, "✅ 三次握手完成! $pcName 已验证")
-                                        updatePeers()
-                                        return
-                                    }
-                                }
-                            }
-                        } catch (e: SocketTimeoutException) {
-                            Log.d(TAG, "⚠️ 等待 ACK 超时: $pcMachineCode")
-                        }
-                        socket.close()
-                        return
-                    } else {
-                        // 不在缓存中，拒绝
-                        val reject = "REJECT|Unknown device\n"
-                        output.write(reject.toByteArray(Charsets.UTF_8))
-                        output.flush()
-                        Log.d(TAG, "❌ 握手拒绝: $pcMachineCode (不在缓存中)")
-                        socket.close()
-                        return
-                    }
+            when {
+                first.startsWith("SYN|") -> session = handleHandshake(socket, reader, writer, first)
+                first == "PING" || first.startsWith("PING|") -> {
+                    writeLine(writer, "PONG|$deviceName|$machineCode")
+                    Thread.sleep(50)
+                }
+                else -> {
+                    writeLine(writer, "ERR|UNSUPPORTED")
+                    Log.w(TAG, "未知请求: $first")
                 }
             }
-
-            // ===== 心跳 PING =====
-            if (request.startsWith("PING")) {
-                val pong = "PONG|$deviceName|$machineCode\n"
-                output.write(pong.toByteArray(Charsets.UTF_8))
-                output.flush()
-                Log.d(TAG, "💓 PONG 已发送")
-                socket.close()
-                return
-            }
-
-            // ===== 未知请求 =====
-            Log.d(TAG, "⚠️ 未知 TCP 请求: $request")
-            socket.close()
-
         } catch (e: Exception) {
-            Log.e(TAG, "TCP 连接处理异常", e)
-            try { socket.close() } catch (_: Exception) {}
+            if (_running.value) Log.d(TAG, "连接结束: ${e.message}")
+        }
+
+        val active = session
+        if (active == null) {
+            closeQuietly(socket)
+            return
+        }
+        readSession(active)
+    }
+
+    private fun handleHandshake(
+        socket: Socket,
+        reader: BufferedReader,
+        writer: BufferedWriter,
+        line: String
+    ): Session? {
+        val parts = line.split('|')
+        if (parts.size < 2) {
+            writeLine(writer, "REJECT|BAD_SYN")
+            return null
+        }
+        val pcCode = parts[1].trim()
+        val pcName = parts.getOrNull(2)?.trim().orEmpty().ifEmpty { "PC" }
+        val ip = socket.inetAddress?.hostAddress ?: ""
+
+        if (pcCode.isEmpty() || pcCode == machineCode) {
+            writeLine(writer, "REJECT|BAD_IDENTITY")
+            return null
+        }
+
+        // 只接受刚刚被发现（或已信任）的设备，避免局域网内任意主机直连
+        val cached = cache[pcCode]
+        val known = verified[pcCode]
+        if (cached == null && known == null) {
+            writeLine(writer, "REJECT|NOT_DISCOVERED")
+            Log.w(TAG, "拒绝未发现设备握手: $pcCode ($ip)")
+            return null
+        }
+
+        writeLine(writer, "SYN-ACK|$machineCode|$deviceName")
+
+        val ack = reader.readLine()?.trim()
+        if (ack == null || !ack.startsWith("ACK|")) {
+            Log.w(TAG, "握手失败：未收到 ACK")
+            return null
+        }
+        val ackCode = ack.split('|').getOrNull(1)?.trim()
+        if (ackCode != machineCode) {
+            writeLine(writer, "REJECT|BAD_ACK")
+            Log.w(TAG, "握手失败：ACK 目标不匹配 ($ackCode)")
+            return null
+        }
+
+        val peer = VerifiedPeer(
+            machineCode = pcCode,
+            ip = ip,
+            deviceName = pcName,
+            verifiedAt = known?.verifiedAt ?: System.currentTimeMillis(),
+            lastSeen = System.currentTimeMillis(),
+            isOnline = true
+        )
+        verified[pcCode] = peer
+        cache.remove(pcCode)
+        saveVerifiedDevices()
+
+        // 同一台 PC 的旧连接先关掉，避免出现两条会话
+        sessions.remove(pcCode)?.let { closeQuietly(it.socket) }
+        val session = Session(peer, socket, reader, writer)
+        sessions[pcCode] = session
+
+        writeLine(writer, "CONNECTED|$deviceName|$machineCode")
+
+        // 握手完成后切换为长连接读超时
+        try {
+            socket.soTimeout = SOCKET_READ_TIMEOUT_MS
+        } catch (_: Exception) {
+        }
+        Log.d(TAG, "握手完成: $pcName ($pcCode)")
+        publish()
+        return session
+    }
+
+    private fun readSession(session: Session) {
+        val socket = session.socket
+        try {
+            while (_running.value && !socket.isClosed) {
+                val line = try {
+                    session.reader.readLine()
+                } catch (_: SocketTimeoutException) {
+                    // 长时间无数据：主动 ping 一次探活
+                    writeLine(session.writer, "PING")
+                    null
+                }
+                if (line == null) {
+                    if (socket.isClosed) break
+                    continue
+                }
+                val text = line.trim()
+                if (text.isEmpty()) continue
+                session.touch()
+                when {
+                    text.startsWith("PONG") -> Unit
+                    text.startsWith("PING") -> writeLine(session.writer, "PONG|$deviceName|$machineCode")
+                    else -> Log.d(TAG, "会话消息: $text")
+                }
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "会话断开: ${e.message}")
+        } finally {
+            sessions.remove(session.peer.machineCode, session)
+            closeQuietly(socket)
+            if (_running.value) {
+                session.peer.isOnline = false
+                publish()
+            }
         }
     }
 
-    // ================================================================
-    //  6. 心跳保活
-    // ================================================================
-    private suspend fun heartbeatLoop() = withContext(Dispatchers.IO) {
-        while (isRunning) {
-            try {
-                val now = System.currentTimeMillis()
+    private fun ensureSession(peer: VerifiedPeer) {
+        if (sessions.containsKey(peer.machineCode)) return
+        // 手机不主动发起连接，等待 PC 重新握手；这里只记录一次日志
+        Log.d(TAG, "等待 ${peer.deviceName} 重新连接")
+    }
 
-                for (entry in verified.values) {
-                    if (now - entry.lastSeen > 60000) {
-                        if (entry.isOnline) {
-                            entry.isOnline = false
-                            Log.d(TAG, "⏰ 设备离线: ${entry.deviceName} (${entry.ip})")
-                            updatePeers()
+    // ================================================================
+    //  心跳 / 离线判定
+    // ================================================================
+    private suspend fun heartbeatLoop() {
+        while (_running.value) {
+            delay(Protocol.HEARTBEAT_INTERVAL_MS)
+            val now = System.currentTimeMillis()
+            var changed = false
+
+            sessions.values.forEach { session ->
+                if (now - session.lastSeen > Protocol.PEER_TIMEOUT_MS) {
+                    Log.d(TAG, "会话超时，关闭: ${session.peer.deviceName}")
+                    closeQuietly(session.socket)
+                    sessions.remove(session.peer.machineCode)
+                    session.peer.isOnline = false
+                    changed = true
+                } else {
+                    try {
+                        writeLine(session.writer, "PING")
+                    } catch (e: Exception) {
+                        closeQuietly(session.socket)
+                        sessions.remove(session.peer.machineCode)
+                        session.peer.isOnline = false
+                        changed = true
+                    }
+                }
+            }
+
+            verified.values.forEach { peer ->
+                if (!sessions.containsKey(peer.machineCode) && peer.isOnline &&
+                    now - peer.lastSeen > Protocol.PEER_TIMEOUT_MS
+                ) {
+                    peer.isOnline = false
+                    changed = true
+                }
+            }
+
+            val expired = cache.filterValues { now - it.receivedAt > Protocol.DISCOVERY_TTL_MS }.keys
+            if (expired.isNotEmpty()) {
+                expired.forEach { cache.remove(it) }
+                changed = true
+            }
+            if (changed) publish()
+        }
+    }
+
+    // 兼容旧调用：手动触发一次对外宣告（可被 PC 的 ACK 逻辑识别）
+    fun announce() {
+        if (!_running.value) return
+        scope?.launch {
+            try {
+                val payload = "TETHER|$deviceName|${primaryIp()}|$machineCode|${System.currentTimeMillis()}"
+                    .toByteArray(Charsets.UTF_8)
+                DatagramSocket().use { socket ->
+                    socket.broadcast = true
+                    localAddresses().forEach { ip ->
+                        val target = Protocol.broadcastAddress(ip) ?: return@forEach
+                        try {
+                            socket.send(
+                                DatagramPacket(
+                                    payload,
+                                    payload.size,
+                                    InetAddress.getByName(target),
+                                    Protocol.UDP_PORT
+                                )
+                            )
+                        } catch (_: Exception) {
                         }
                     }
                 }
-
-                // 清理过期缓存
-                val expiredKeys = cache.entries
-                    .filter { now - it.value.receivedAt > CACHE_TTL_MS }
-                    .map { it.key }
-                for (key in expiredKeys) {
-                    cache.remove(key)
-                }
-
-                updatePeers()
             } catch (e: Exception) {
-                Log.e(TAG, "心跳异常", e)
+                Log.w(TAG, "announce 失败: ${e.message}")
             }
-            delay(HEARTBEAT_INTERVAL_MS)
         }
     }
 
     // ================================================================
-    //  7. 静默自动重连
-    // ================================================================
-    private suspend fun autoReconnectLoop() = withContext(Dispatchers.IO) {
-        while (isRunning) {
-            try {
-                val now = System.currentTimeMillis()
-
-                for (peer in verified.values) {
-                    if (!peer.isOnline && now - peer.verifiedAt < 300000) {
-                        Log.d(TAG, "🔄 尝试静默重连: ${peer.deviceName} (${peer.ip})")
-                        // TODO: 实现 TCP 重连逻辑
-                        // 这里可以调用重新建立 TCP 连接的方法
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "重连异常", e)
-            }
-            delay(30000) // 30 秒检查一次
-        }
-    }
-
-    // ================================================================
-    //  8. 持久化
+    //  持久化
     // ================================================================
     private fun saveVerifiedDevices() {
         try {
-            val json = verified.values.map { peer ->
-                "${peer.machineCode}|${peer.ip}|${peer.deviceName}|${peer.verifiedAt}|${peer.lastSeen}"
-            }.joinToString(";;;")
-            prefs.edit().putString(KEY_VERIFIED_DEVICES, json).apply()
+            val array = JSONArray()
+            verified.values.forEach { peer ->
+                array.put(
+                    JSONObject()
+                        .put("machineCode", peer.machineCode)
+                        .put("ip", peer.ip)
+                        .put("deviceName", peer.deviceName)
+                        .put("verifiedAt", peer.verifiedAt)
+                )
+            }
+            prefs.edit().putString(KEY_VERIFIED, array.toString()).apply()
         } catch (e: Exception) {
-            Log.e(TAG, "保存设备失败", e)
+            Log.e(TAG, "保存信任设备失败", e)
         }
     }
 
     private fun loadVerifiedDevices() {
         try {
-            val json = prefs.getString(KEY_VERIFIED_DEVICES, "") ?: ""
-            if (json.isEmpty()) return
-
-            val loaded = json.split(";;;").mapNotNull { entry ->
-                val parts = entry.split("|")
-                if (parts.size >= 5) {
-                    VerifiedPeer(
-                        machineCode = parts[0],
-                        ip = parts[1],
-                        deviceName = parts[2],
-                        verifiedAt = parts[3].toLongOrNull() ?: 0,
-                        lastSeen = parts[4].toLongOrNull() ?: 0,
-                        isOnline = false,
-                        socket = null
-                    )
-                } else null
+            val raw = prefs.getString(KEY_VERIFIED, null) ?: return
+            val array = JSONArray(raw)
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val code = obj.optString("machineCode")
+                if (code.isEmpty()) continue
+                verified[code] = VerifiedPeer(
+                    machineCode = code,
+                    ip = obj.optString("ip"),
+                    deviceName = obj.optString("deviceName", "PC"),
+                    verifiedAt = obj.optLong("verifiedAt", System.currentTimeMillis()),
+                    lastSeen = 0,
+                    isOnline = false
+                )
             }
-            loaded.forEach { verified[it.machineCode] = it }
-            Log.d(TAG, "📂 加载 ${loaded.size} 个已信任设备")
+            Log.d(TAG, "载入信任设备 ${verified.size} 台")
         } catch (e: Exception) {
-            Log.e(TAG, "加载设备失败", e)
+            Log.e(TAG, "读取信任设备失败", e)
         }
     }
 
-    // ================================================================
-    //  9. 更新 UI 状态
-    // ================================================================
-    private fun updatePeers() {
-        val peerList = verified.values.map { it.toPeerInfo() }
-        _verifiedPeers.value = peerList
-
-        val cachedList = cache.values.map { it.identity.toPeerInfo(false) }
-        _peers.value = (peerList + cachedList).distinctBy { it.machineCode }
+    fun forget(machineCode: String) {
+        sessions.remove(machineCode)?.let { closeQuietly(it.socket) }
+        verified.remove(machineCode)
+        saveVerifiedDevices()
+        publish()
     }
 
     // ================================================================
-    //  10. 辅助方法
+    //  状态发布
     // ================================================================
-    private fun getPrimaryIP(): String {
+    private fun publish() {
+        val verifiedList = verified.values
+            .map { it.toPeerInfo() }
+            .sortedWith(compareByDescending<PeerInfo> { it.isOnline }.thenBy { it.deviceName })
+
+        val verifiedCodes = verified.keys
+        val cachedList = cache.values
+            .filter { it.identity.machineCode !in verifiedCodes }
+            .map { it.identity.toPeerInfo(false) }
+            .sortedBy { it.deviceName }
+
+        _verifiedPeers.value = verifiedList
+        _peers.value = (verifiedList + cachedList).distinctBy { it.machineCode }
+    }
+
+    // ================================================================
+    //  工具
+    // ================================================================
+    private fun writeLine(writer: BufferedWriter, line: String) {
         try {
-            val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            val wifiInfo = wifiManager.connectionInfo
-            val ip = wifiInfo.ipAddress
-            return String.format("%d.%d.%d.%d",
-                ip and 0xFF,
-                ip shr 8 and 0xFF,
-                ip shr 16 and 0xFF,
-                ip shr 24 and 0xFF
-            )
-        } catch (e: Exception) {
-            return "127.0.0.1"
+            writer.write(line)
+            writer.write("\n")
+            writer.flush()
+        } catch (_: Exception) {
         }
     }
 
-    private fun getLocalIPs(): List<String> {
+    private fun closeQuietly(socket: Socket?) {
+        try {
+            socket?.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun localAddresses(): List<String> {
         val result = mutableListOf<String>()
         try {
-            NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { ni ->
-                ni.inetAddresses?.toList()?.forEach { addr ->
-                    if (!addr.isLoopbackAddress && addr is Inet4Address) {
-                        val ip = addr.hostAddress ?: return@forEach
-                        if (isPrivateIp(ip)) {
-                            result.add(ip)
-                        }
+            for (ni in Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp || ni.isLoopback) continue
+                for (addr in Collections.list(ni.inetAddresses)) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val host = addr.hostAddress ?: continue
+                        if (Protocol.isPrivateIpv4(host)) result.add(host)
                     }
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "获取本地 IP 失败", e)
+            Log.w(TAG, "枚举网卡失败: ${e.message}")
         }
-        if (result.isEmpty()) result.add("127.0.0.1")
-        return result
+        return result.distinct()
     }
 
-    private fun isPrivateIp(ip: String): Boolean {
-        return ip.startsWith("192.168.") ||
-                ip.startsWith("10.") ||
-                ip.startsWith("172.16.") ||
-                ip.startsWith("172.17.") ||
-                ip.startsWith("172.18.") ||
-                ip.startsWith("172.19.") ||
-                ip.startsWith("172.20.") ||
-                ip.startsWith("172.21.") ||
-                ip.startsWith("172.22.") ||
-                ip.startsWith("172.23.") ||
-                ip.startsWith("172.24.") ||
-                ip.startsWith("172.25.") ||
-                ip.startsWith("172.26.") ||
-                ip.startsWith("172.27.") ||
-                ip.startsWith("172.28.") ||
-                ip.startsWith("172.29.") ||
-                ip.startsWith("172.30.") ||
-                ip.startsWith("172.31.")
-    }
-
-    private fun getBroadcastAddress(ip: String): InetAddress? {
+    private fun primaryIp(): String {
+        localAddresses().firstOrNull()?.let { return it }
+        // 退化方案：读取 WifiManager（部分机型 NetworkInterface 不可用时）
         try {
-            val parts = ip.split('.')
-            if (parts.size == 4) {
-                return InetAddress.getByName("${parts[0]}.${parts[1]}.${parts[2]}.255")
+            val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            @Suppress("DEPRECATION")
+            val value = wifi.connectionInfo.ipAddress
+            if (value != 0) {
+                return "${value and 0xFF}.${value shr 8 and 0xFF}.${value shr 16 and 0xFF}.${value shr 24 and 0xFF}"
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "获取广播地址失败", e)
+        } catch (_: Exception) {
         }
-        return null
+        return "127.0.0.1"
     }
 
-    private fun isLoopback(ip: String): Boolean {
-        return ip == "127.0.0.1" || ip == "::1" || ip.startsWith("127.")
+    private fun parseIdentity(text: String, sourceIp: String): IdentityPacket? {
+        val parts = text.split('|')
+        if (parts.size < 4) return null
+        val code = parts[3].trim()
+        if (code.isEmpty()) return null
+        return IdentityPacket(
+            deviceName = parts[1].ifBlank { "PC" },
+            ip = parts[2].ifBlank { sourceIp },
+            machineCode = code,
+            timestamp = parts.getOrNull(4)?.toLongOrNull() ?: 0L
+        )
     }
 
-    private fun generateMachineCode(): String {
-        try {
-            val builder = StringBuilder()
-            builder.append(android.provider.Settings.Secure.getString(
-                context.contentResolver,
-                android.provider.Settings.Secure.ANDROID_ID
-            ))
-            builder.append(android.os.Build.MODEL)
-            builder.append(android.os.Build.MANUFACTURER)
-            builder.append(android.os.Build.SERIAL)
-
-            val bytes = builder.toString().toByteArray(Charsets.UTF_8)
-            val digest = java.security.MessageDigest.getInstance("SHA-256")
-            val hash = digest.digest(bytes)
-            return android.util.Base64.encodeToString(hash, android.util.Base64.NO_WRAP)
-                .replace("/", "_")
-                .replace("+", "-")
-                .substring(0, 16)
+    private fun buildMachineCode(): String {
+        return try {
+            val raw = buildString {
+                append(Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID))
+                append('|')
+                append(Build.MODEL)
+                append('|')
+                append(Build.MANUFACTURER)
+            }
+            val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+            Base64.encodeToString(digest, Base64.NO_WRAP or Base64.URL_SAFE)
+                .trimEnd('=')
+                .take(16)
         } catch (e: Exception) {
-            return java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 16)
+            Log.w(TAG, "生成设备码失败，使用临时码", e)
+            java.util.UUID.randomUUID().toString().replace("-", "").take(16)
         }
     }
 
     // ================================================================
     //  数据结构
     // ================================================================
+    private class Session(
+        val peer: VerifiedPeer,
+        val socket: Socket,
+        val reader: BufferedReader,
+        val writer: BufferedWriter
+    ) {
+        @Volatile
+        var lastSeen: Long = System.currentTimeMillis()
+
+        fun touch() {
+            lastSeen = System.currentTimeMillis()
+            peer.lastSeen = lastSeen
+            peer.isOnline = true
+        }
+    }
+
     data class IdentityPacket(
-        val type: String,
         val deviceName: String,
         val ip: String,
         val machineCode: String,
         val timestamp: Long
     ) {
-        companion object {
-            fun parse(data: String, sourceIp: String): IdentityPacket? {
-                try {
-                    val parts = data.split('|')
-                    if (parts.size < 5) return null
-                    if (parts[0] != "TETHER_AGENT") return null
-                    return IdentityPacket(
-                        type = parts[0],
-                        deviceName = parts[1],
-                        ip = if (parts[2].isNotEmpty()) parts[2] else sourceIp,
-                        machineCode = parts[3],
-                        timestamp = parts[4].toLongOrNull() ?: 0
-                    )
-                } catch (e: Exception) {
-                    return null
-                }
-            }
-        }
-
-        fun toPeerInfo(verified: Boolean = false): PeerInfo {
-            return PeerInfo(
-                machineCode = machineCode,
-                ip = ip,
-                deviceName = deviceName,
-                isOnline = true,
-                isVerified = verified,
-                lastSeen = timestamp
-            )
-        }
+        fun toPeerInfo(isVerified: Boolean = false): PeerInfo = PeerInfo(
+            machineCode = machineCode,
+            ip = ip,
+            deviceName = deviceName,
+            isOnline = true,
+            isVerified = isVerified,
+            lastSeen = timestamp
+        )
     }
 
-    data class CachedPeer(
-        val identity: IdentityPacket,
-        val receivedAt: Long,
-        val isAgent: Boolean
-    )
+    data class CachedPeer(val identity: IdentityPacket, val receivedAt: Long)
 
-    data class VerifiedPeer(
+    class VerifiedPeer(
         val machineCode: String,
-        val ip: String,
-        val deviceName: String,
-        var verifiedAt: Long,
-        var lastSeen: Long,
-        var isOnline: Boolean,
-        var socket: Socket? = null
+        @Volatile var ip: String,
+        @Volatile var deviceName: String,
+        val verifiedAt: Long,
+        @Volatile var lastSeen: Long,
+        @Volatile var isOnline: Boolean
     ) {
-        fun toPeerInfo(): PeerInfo {
-            return PeerInfo(
-                machineCode = machineCode,
-                ip = ip,
-                deviceName = deviceName,
-                isOnline = isOnline,
-                isVerified = true,
-                lastSeen = lastSeen
-            )
-        }
+        fun toPeerInfo(): PeerInfo = PeerInfo(
+            machineCode = machineCode,
+            ip = ip,
+            deviceName = deviceName,
+            isOnline = isOnline,
+            isVerified = true,
+            lastSeen = lastSeen
+        )
     }
 
     data class PeerInfo(

@@ -1,103 +1,45 @@
-name: Build PC Agent (Windows)
+name: Build Tether Agent
 
 on:
-  workflow_dispatch:
   push:
+    branches: [ main, master, develop ]
     paths:
       - 'agent/**'
       - '.github/workflows/build-agent.yml'
-    branches: [ "main", "master" ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: windows-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup .NET
+      - name: Setup .NET 8
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 8.0.x
+          dotnet-version: '8.0.x'
 
-      - name: Restore dependencies
-        run: dotnet restore agent/TetherAgent.csproj
-        shell: pwsh
+      - name: Restore
+        working-directory: agent
+        run: dotnet restore
 
-      - name: Build project
-        run: dotnet build agent/TetherAgent.csproj -c Release --no-restore
-        shell: pwsh
+      - name: Build
+        working-directory: agent
+        run: dotnet build -c Release --no-restore
 
-      - name: Publish Windows executable
-        run: |
-          dotnet publish agent/TetherAgent.csproj `
-            -c Release `
-            -r win-x64 `
-            --self-contained true `
-            -p:PublishSingleFile=true `
-            -p:DebugType=none `
-            -p:DebugSymbols=false `
-            -o ./publish
-        shell: pwsh
+      - name: Publish (framework-dependent single file)
+        working-directory: agent
+        run:
+          dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o ../publish/agent
 
-      - name: Upload Artifact
+      - name: Upload Agent artifact
         uses: actions/upload-artifact@v4
         with:
-          name: TetherAgent-Windows
-          path: ./publish/TetherAgent.exe
+          name: tether-agent-win-x64
+          path: publish/agent/**
+          if-no-files-found: error
           retention-days: 30
-
-      - name: Send build status email via Resend
-        if: always()
-        shell: pwsh
-        env:
-          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
-          NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
-          SENDER_EMAIL: ${{ secrets.SENDER_EMAIL }}
-          BUILD_STATUS: ${{ job.status }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
-          GITHUB_SHA: ${{ github.sha }}
-          GITHUB_ACTOR: ${{ github.actor }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          $STATUS_EMOJI = if ($env:BUILD_STATUS -eq "success") { "✅" } else { "❌" }
-          $SHORT_SHA = $env:GITHUB_SHA.Substring(0, 7)
-      
-          $HTML_BODY = @"
-          <div style="max-width:600px;margin:0 auto;font-family:Arial,sans-serif;padding:20px;background:#f9fafb;border-radius:12px;border:1px solid #e5e7eb;">
-            <div style="background:#ffffff;border-radius:8px;padding:24px;box-shadow:0 1px 3px rgba(0,0,0,0.06);">
-              <div style="display:flex;align-items:center;gap:12px;margin-bottom:20px;">
-                <span style="font-size:28px;">$STATUS_EMOJI</span>
-                <span style="font-size:18px;font-weight:600;color:#1f2937;">Tether Agent 构建 $env:BUILD_STATUS</span>
-              </div>
-              <table style="width:100%;border-collapse:collapse;font-size:14px;color:#374151;">
-                <tr><td style="padding:6px 0;color:#6b7280;width:80px;">分支</td><td style="padding:6px 0;font-weight:500;">$env:GITHUB_REF_NAME</td></tr>
-                <tr><td style="padding:6px 0;color:#6b7280;">提交</td><td style="padding:6px 0;font-family:monospace;font-size:13px;">$SHORT_SHA</td></tr>
-                <tr><td style="padding:6px 0;color:#6b7280;">触发人</td><td style="padding:6px 0;font-weight:500;">$env:GITHUB_ACTOR</td></tr>
-              </table>
-              <div style="margin-top:20px;padding-top:16px;border-top:1px solid #f3f4f6;">
-                <a href="$env:RUN_URL" style="color:#3b82f6;text-decoration:none;font-size:14px;font-weight:500;">查看日志 →</a>
-              </div>
-            </div>
-            <div style="text-align:center;margin-top:16px;font-size:12px;color:#9ca3af;">
-              GitHub Actions · Tether CI
-            </div>
-          </div>
-          "@
-      
-          # 用 ConvertTo-Json 自动转义
-          $BODY = @{
-            from = $env:SENDER_EMAIL
-            to = @($env:NOTIFY_EMAIL)
-            subject = "Tether Agent 构建 $env:BUILD_STATUS - $env:GITHUB_REF_NAME"
-            html = $HTML_BODY
-          } | ConvertTo-Json -Compress
-      
-          Invoke-RestMethod -Uri "https://api.resend.com/emails" `
-            -Method Post `
-            -Headers @{
-              "Authorization" = "Bearer $env:RESEND_API_KEY"
-              "Content-Type" = "application/json; charset=utf-8"
-            } `
-            -Body $BODY

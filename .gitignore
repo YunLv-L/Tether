@@ -32,3 +32,8 @@ google-services.json
 
 # Android Profiling
 *.hprof
+
+# .NET build output
+**/bin/
+**/obj/
+publish/

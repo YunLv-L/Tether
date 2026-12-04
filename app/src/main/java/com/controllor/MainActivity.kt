@@ -35,8 +35,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         // 1️⃣ IdentityManager
-        identityManager = IdentityManager(applicationContext)
-        identityManager.start()
+        identityManager = (application as TetherApp).identityManager
 
         // 2️⃣ 权限通道
         CommandExecutor.init(applicationContext)
@@ -51,7 +50,7 @@ class MainActivity : ComponentActivity() {
                     viewModel.init(applicationContext)
                     viewModel.setIdentityManager(identityManager)
                 }
-                TetherApp(
+                TetherAppUi(
                     viewModel = viewModel,
                     identityManager = identityManager
                 )
@@ -91,8 +90,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        identityManager.stop()
-        ShizukuManager.destroy()
+        // IdentityManager 属于 Application，退出界面时不要停止监听
+        if (isFinishing) ShizukuManager.destroy()
     }
 
     override fun onResume() {
@@ -109,7 +108,7 @@ class MainActivity : ComponentActivity() {
 // ============================================================
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
-fun TetherApp(
+fun TetherAppUi(
     viewModel: TetherViewModel = viewModel(),
     identityManager: IdentityManager
 ) {
@@ -308,7 +307,7 @@ fun TetherApp(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(devices) { device ->
-                        val isSelected = device == selectedDevice
+                        val isSelected = device.id == selectedDevice?.id
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()

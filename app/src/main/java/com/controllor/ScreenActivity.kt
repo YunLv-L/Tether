@@ -9,7 +9,6 @@ import android.os.Looper
 import android.util.Log
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
-import android.view.View
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.TextView
@@ -19,10 +18,15 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
+import java.io.InputStream
+import java.net.InetSocketAddress
 import java.net.Socket
 
 class ScreenActivity : ComponentActivity() {
+
     private lateinit var imageView: ImageView
     private lateinit var tvResolution: TextView
     private lateinit var tvFps: TextView
@@ -30,20 +34,26 @@ class ScreenActivity : ComponentActivity() {
     private lateinit var btnClose: ImageButton
 
     private var socket: Socket? = null
-    private var isRunning = false
+
+    @Volatile
+    private var running = false
+
     private val handler = Handler(Looper.getMainLooper())
 
-    // 缩放相关
     private var scaleFactor = 1.0f
     private var scaleDetector: ScaleGestureDetector? = null
 
-    // FPS 统计
     private var frameCount = 0
     private var lastFpsUpdate = 0L
+    private var lastBitmap: Bitmap? = null
+
+    private var landscape = false
 
     companion object {
         private const val TAG = "ScreenActivity"
-        private const val STREAM_PORT = 5557
+        private const val MAX_FRAME_BYTES = 8 * 1024 * 1024
+        private const val CONNECT_TIMEOUT_MS = 5000
+        private const val READ_TIMEOUT_MS = 10000
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -56,18 +66,15 @@ class ScreenActivity : ComponentActivity() {
         btnRotate = findViewById(R.id.btnRotate)
         btnClose = findViewById(R.id.btnClose)
 
-        // 双指缩放
         scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
-                scaleFactor *= detector.scaleFactor
-                scaleFactor = scaleFactor.coerceIn(0.3f, 3.0f)
+                scaleFactor = (scaleFactor * detector.scaleFactor).coerceIn(0.3f, 3.0f)
                 imageView.scaleX = scaleFactor
                 imageView.scaleY = scaleFactor
                 return true
             }
         })
 
-        // 触摸事件（缩放 + 拖拽）
         var lastTouchX = 0f
         var lastTouchY = 0f
         imageView.setOnTouchListener { _, event ->
@@ -76,12 +83,11 @@ class ScreenActivity : ComponentActivity() {
                     lastTouchX = event.x
                     lastTouchY = event.y
                 }
+
                 MotionEvent.ACTION_MOVE -> {
                     if (event.pointerCount == 1) {
-                        val dx = event.x - lastTouchX
-                        val dy = event.y - lastTouchY
-                        imageView.translationX += dx
-                        imageView.translationY += dy
+                        imageView.translationX += event.x - lastTouchX
+                        imageView.translationY += event.y - lastTouchY
                         lastTouchX = event.x
                         lastTouchY = event.y
                     }
@@ -91,131 +97,170 @@ class ScreenActivity : ComponentActivity() {
             true
         }
 
-        // 横竖屏切换
-        var currentOrientation = 0
         btnRotate.setOnClickListener {
-            currentOrientation = if (currentOrientation == 0) 1 else 0
-            requestedOrientation = if (currentOrientation == 0) {
-                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-            } else {
+            landscape = !landscape
+            requestedOrientation = if (landscape) {
                 ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             }
         }
 
-        btnClose.setOnClickListener {
-            finish()
-        }
+        btnClose.setOnClickListener { finish() }
 
-        val ip = intent.getStringExtra("ip") ?: run {
+        val ip = intent.getStringExtra("ip")
+        if (ip.isNullOrEmpty()) {
+            Toast.makeText(this, "缺少设备 IP", Toast.LENGTH_SHORT).show()
             finish()
             return
         }
+        val machineCode = intent.getStringExtra("machineCode").orEmpty()
+        val quality = intent.getIntExtra("quality", 1)
 
         tvResolution.text = "连接中..."
         tvFps.text = "0 fps"
 
         lifecycleScope.launch {
-            connectToStream(ip)
+            connectToStream(ip, machineCode, quality)
         }
     }
 
-    private suspend fun connectToStream(ip: String) {
+    private suspend fun connectToStream(ip: String, machineCode: String, quality: Int) {
         withContext(Dispatchers.IO) {
             try {
-                socket = Socket(ip, STREAM_PORT).apply {
-                    tcpNoDelay = true
-                    receiveBufferSize = 8192
-                    sendBufferSize = 8192
+                val client = Socket()
+                client.connect(InetSocketAddress(ip, Protocol.STREAM_PORT), CONNECT_TIMEOUT_MS)
+                client.tcpNoDelay = true
+                client.soTimeout = READ_TIMEOUT_MS
+                client.receiveBufferSize = 256 * 1024
+                socket = client
+                running = true
+
+                val rawIn: InputStream = BufferedInputStream(client.getInputStream(), 64 * 1024)
+                val input = DataInputStream(rawIn)
+
+                // 握手：HELLO|<machineCode>|<quality>
+                val hello = "HELLO|$machineCode|$quality\n"
+                client.getOutputStream().write(hello.toByteArray(Charsets.UTF_8))
+                client.getOutputStream().flush()
+
+                val header = readLine(input)
+                if (header == null) {
+                    postToast("画面服务无响应")
+                    return@withContext
                 }
-                val inputStream = DataInputStream(socket!!.getInputStream())
-
-                // 读取分辨率
-                val sizeInfo = StringBuilder()
-                var ch: Char
-                while (true) {
-                    ch = inputStream.read().toChar()
-                    if (ch == '\n') break
-                    sizeInfo.append(ch)
+                if (header.startsWith("DENY")) {
+                    postToast("设备拒绝连接: ${header.substringAfter('|', "未授权")}")
+                    return@withContext
                 }
-                val parts = sizeInfo.toString().split("|")
-                if (parts.size == 2) {
-                    val finalWidth = parts[0]
-                    val finalHeight = parts[1]
-                    handler.post {
-                        tvResolution.text = "${finalWidth}x${finalHeight}"
-                    }
-                }
+                val headerParts = header.split('|')
+                val width = headerParts.getOrNull(1)?.toIntOrNull() ?: 0
+                val height = headerParts.getOrNull(2)?.toIntOrNull() ?: 0
+                handler.post { tvResolution.text = if (width > 0) "${width}x${height}" else "未知分辨率" }
 
-                isRunning = true
+                val lengthBuffer = ByteArray(4)
+                while (running) {
+                    input.readFully(lengthBuffer, 0, 4)
+                    val length = (lengthBuffer[0].toInt() and 0xFF) or
+                            ((lengthBuffer[1].toInt() and 0xFF) shl 8) or
+                            ((lengthBuffer[2].toInt() and 0xFF) shl 16) or
+                            ((lengthBuffer[3].toInt() and 0xFF) shl 24)
 
-                while (isRunning) {
-                    try {
-                        // 读取长度
-                        val lengthBytes = ByteArray(4)
-                        var read = 0
-                        while (read < 4) {
-                            read += inputStream.read(lengthBytes, read, 4 - read)
-                        }
-                        val imageLength = (lengthBytes[0].toInt() and 0xFF) or
-                                (lengthBytes[1].toInt() and 0xFF shl 8) or
-                                (lengthBytes[2].toInt() and 0xFF shl 16) or
-                                (lengthBytes[3].toInt() and 0xFF shl 24)
-
-                        if (imageLength <= 0 || imageLength > 5 * 1024 * 1024) continue
-
-                        // 读取图像数据
-                        val imageData = ByteArray(imageLength)
-                        read = 0
-                        while (read < imageLength) {
-                            read += inputStream.read(imageData, read, imageLength - read)
-                        }
-
-                        val bitmap = BitmapFactory.decodeByteArray(imageData, 0, imageData.size)
-                        if (bitmap != null) {
-                            frameCount++
-                            val now = System.currentTimeMillis()
-                            if (now - lastFpsUpdate >= 1000) {
-                                val fps = frameCount
-                                handler.post {
-                                    tvFps.text = "${fps} fps"
-                                }
-                                frameCount = 0
-                                lastFpsUpdate = now
-                            }
-                            handler.post {
-                                imageView.setImageBitmap(bitmap)
-                                // 维持缩放比例
-                                imageView.scaleX = scaleFactor
-                                imageView.scaleY = scaleFactor
-                            }
-                        }
-                    } catch (e: Exception) {
-                        Log.e(TAG, "接收异常", e)
+                    if (length <= 0 || length > MAX_FRAME_BYTES) {
+                        Log.w(TAG, "非法帧长度 $length，断开连接")
+                        postToast("画面数据异常，已断开")
                         break
                     }
+
+                    val data = ByteArray(length)
+                    input.readFully(data)
+
+                    val bitmap = BitmapFactory.decodeByteArray(data, 0, length)
+                    if (bitmap == null) {
+                        Log.w(TAG, "帧解码失败")
+                        continue
+                    }
+                    showFrame(bitmap)
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "连接异常", e)
-                handler.post {
-                    Toast.makeText(this@ScreenActivity, "连接失败: ${e.message}", Toast.LENGTH_SHORT).show()
-                    finish()
-                }
+                if (running) postToast("连接中断: ${e.message}")
             } finally {
-                socket?.close()
-                isRunning = false
+                running = false
+                try {
+                    socket?.close()
+                } catch (_: Exception) {
+                }
+                socket = null
+            }
+        }
+    }
+
+    private fun showFrame(bitmap: Bitmap) {
+        frameCount++
+        val now = System.currentTimeMillis()
+        val fps = if (now - lastFpsUpdate >= 1000) {
+            val value = frameCount
+            frameCount = 0
+            lastFpsUpdate = now
+            value
+        } else {
+            -1
+        }
+
+        handler.post {
+            if (isFinishing || isDestroyed) {
+                bitmap.recycle()
+                return@post
+            }
+            val previous = lastBitmap
+            imageView.setImageBitmap(bitmap)
+            imageView.scaleX = scaleFactor
+            imageView.scaleY = scaleFactor
+            lastBitmap = bitmap
+            if (previous != null && previous !== bitmap && !previous.isRecycled) {
+                previous.recycle()
+            }
+            if (fps >= 0) tvFps.text = "$fps fps"
+        }
+    }
+
+    /** 读取一行 '\n' 结尾的文本，遇到 -1 返回 null。 */
+    private fun readLine(input: DataInputStream): String? {
+        val buffer = ByteArrayOutputStream(64)
+        while (true) {
+            val b = input.read()
+            if (b == -1) return null
+            if (b == '\n'.code) break
+            if (b != '\r'.code) buffer.write(b)
+            if (buffer.size() > 512) return null
+        }
+        return buffer.toString("UTF-8")
+    }
+
+    private fun postToast(message: String) {
+        handler.post {
+            if (!isFinishing) {
+                Toast.makeText(this@ScreenActivity, message, Toast.LENGTH_SHORT).show()
+                finish()
             }
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        isRunning = false
-        socket?.close()
+        running = false
+        try {
+            socket?.close()
+        } catch (_: Exception) {
+        }
+        socket = null
+        lastBitmap?.takeIf { !it.isRecycled }?.recycle()
+        lastBitmap = null
+        imageView.setImageDrawable(null)
     }
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
-        // 屏幕旋转后重置缩放
         imageView.scaleX = scaleFactor
         imageView.scaleY = scaleFactor
     }

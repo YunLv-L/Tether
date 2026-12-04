@@ -5,41 +5,30 @@
     <TargetFramework>net8.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
     <UseWPF>true</UseWPF>
-    <!-- 改为 false，使用系统安装的 .NET 运行时 -->
+    <!-- 使用托盘图标，需要 Windows Forms 框架引用 -->
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <SelfContained>false</SelfContained>
-    <!-- 应用图标 -->
-    <ApplicationIcon>app.ico</ApplicationIcon>
-    <AssemblyTitle>Tether Agent</AssemblyTitle>
-    <AssemblyDescription>PC 端被控程序 - WPF MD3</AssemblyDescription>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
-    <!-- 指定运行时标识符，确保在 Windows 上运行 -->
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
-    <!-- 启用 PublishSingleFile，便于分发（仅打包 exe，运行时由系统提供） -->
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AssemblyTitle>Tether Agent</AssemblyTitle>
+    <AssemblyDescription>Tether PC 端被控程序</AssemblyDescription>
+    <Version>1.1.0</Version>
+    <AssemblyVersion>1.1.0.0</AssemblyVersion>
+    <FileVersion>1.1.0.0</FileVersion>
     <PublishSingleFile>true</PublishSingleFile>
-    <!-- 发布时去除不必要的文件，减小体积 -->
     <PublishTrimmed>false</PublishTrimmed>
-    <!-- 启用 AOT 编译优化（可选，可提升启动速度） -->
     <PublishAot>false</PublishAot>
+    <!-- WPF + WinForms 混用时的隐式 using 冲突，统一关闭隐式 using -->
+    <ImplicitUsings>disable</ImplicitUsings>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="MaterialDesignThemes" Version="5.3.2" />
-    <PackageReference Include="MaterialDesignColors" Version="5.3.2" />
-    <PackageReference Include="System.Drawing.Common" Version="8.0.0" />
+    <!-- Roboto 字体随生成目录输出（与 MaterialDesignTheme 的字体族匹配） -->
+    <None Include="build\Resources\Roboto\*.ttf"
+          Link="Resources\Roboto\%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
-
-  <!-- 正确引用 Windows Forms -->
-  <ItemGroup>
-    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WindowsForms" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <None Include="build\**\*">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-  </ItemGroup>
-
-  <Import Project="build\MaterialDesignThemes.targets" />
 
 </Project>

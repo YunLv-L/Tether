@@ -3,21 +3,33 @@ package com.tether.controller;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.os.Handler;
-import android.os.IBinder;
 import android.os.Looper;
 import android.util.Log;
 
-import rikka.shizuku.Shizuku;
-import rikka.shizuku.ShizukuProvider;
-import rikka.shizuku.SystemServiceHelper;
-
 import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.lang.reflect.Method;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.TimeUnit;
 
+import rikka.shizuku.Shizuku;
+import rikka.shizuku.ShizukuRemoteProcess;
+
+/**
+ * Shizuku 执行通道。
+ *
+ * 说明：Shizuku 并不存在名为 "shell" 的系统服务（老版本通过反射 getSystemService("shell")
+ * 永远拿不到 binder，这也是之前“有权限却执行不了命令”的根因）。
+ * Shizuku 13.x 将 newProcess 设为 private，这里用反射调用以 shell(uid 2000) 身份启动子进程。
+ */
 public class ShizukuManager {
     private static final String TAG = "ShizukuManager";
     private static final int PERMISSION_REQUEST_CODE = 1000;
+    private static final long COMMAND_TIMEOUT_SECONDS = 5;
 
     private static boolean isInitialized = false;
     private static Context appContext;
@@ -26,42 +38,21 @@ public class ShizukuManager {
     private static Shizuku.OnBinderDeadListener binderDeadListener = null;
     private static Shizuku.OnRequestPermissionResultListener requestPermissionResultListener = null;
 
-    private static IBinder shellServiceBinder = null;
-    private static int shellRetryCount = 0;
-    private static final int MAX_SHELL_RETRIES = 5;
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     // ==================== 初始化 ====================
     public static void init(Context context) {
         appContext = context.getApplicationContext();
-
-        if (isInitialized) {
-            Log.d(TAG, "Shizuku 已初始化，跳过");
-            return;
-        }
+        if (isInitialized) return;
 
         try {
-            ShizukuProvider.enableMultiProcessSupport(true);
-
-            binderReceivedListener = () -> {
-                Log.d(TAG, "✅ Shizuku Binder 已连接");
-                initShellServiceWithRetry();
-            };
-
-            binderDeadListener = () -> {
-                Log.d(TAG, "❌ Shizuku Binder 已断开");
-                shellServiceBinder = null;
-                shellRetryCount = 0;
-            };
+            binderReceivedListener = () -> Log.d(TAG, "Shizuku binder 已连接");
+            binderDeadListener = () -> Log.d(TAG, "Shizuku binder 已断开");
 
             requestPermissionResultListener = (requestCode, grantResult) -> {
                 if (requestCode == PERMISSION_REQUEST_CODE) {
                     boolean granted = grantResult == PackageManager.PERMISSION_GRANTED;
-                    Log.d(TAG, granted ? "✅ Shizuku 权限已授予" : "❌ Shizuku 权限被拒绝");
-                    if (granted) {
-                        shellRetryCount = 0;
-                        mainHandler.postDelayed(() -> initShellServiceWithRetry(), 500);
-                    }
+                    Log.d(TAG, granted ? "Shizuku 权限已授予" : "Shizuku 权限被拒绝");
                 }
             };
 
@@ -70,179 +61,182 @@ public class ShizukuManager {
             Shizuku.addRequestPermissionResultListener(requestPermissionResultListener);
 
             isInitialized = true;
-            Log.d(TAG, "✅ Shizuku 初始化完成");
-
-            if (canUseHighPrivilege()) {
-                initShellServiceWithRetry();
-            }
-        } catch (Exception e) {
-            Log.e(TAG, "❌ Shizuku 初始化失败", e);
-            destroy();
+            Log.d(TAG, "Shizuku 初始化完成");
+        } catch (Throwable e) {
+            Log.e(TAG, "Shizuku 初始化失败（可能未安装 Shizuku）", e);
             isInitialized = false;
         }
     }
 
     public static void destroy() {
-        if (binderReceivedListener != null) {
-            try { Shizuku.removeBinderReceivedListener(binderReceivedListener); } catch (Exception ignored) {}
-        }
-        if (binderDeadListener != null) {
-            try { Shizuku.removeBinderDeadListener(binderDeadListener); } catch (Exception ignored) {}
-        }
-        if (requestPermissionResultListener != null) {
-            try { Shizuku.removeRequestPermissionResultListener(requestPermissionResultListener); } catch (Exception ignored) {}
+        try {
+            if (binderReceivedListener != null) {
+                Shizuku.removeBinderReceivedListener(binderReceivedListener);
+            }
+            if (binderDeadListener != null) {
+                Shizuku.removeBinderDeadListener(binderDeadListener);
+            }
+            if (requestPermissionResultListener != null) {
+                Shizuku.removeRequestPermissionResultListener(requestPermissionResultListener);
+            }
+        } catch (Throwable ignored) {
         }
         binderReceivedListener = null;
         binderDeadListener = null;
         requestPermissionResultListener = null;
-        shellServiceBinder = null;
-        shellRetryCount = 0;
         isInitialized = false;
-        Log.d(TAG, "Shizuku 已销毁");
     }
 
-    // ==================== 获取 Shell 服务（带重试） ====================
-    private static void initShellServiceWithRetry() {
-        if (shellRetryCount >= MAX_SHELL_RETRIES) {
-            Log.e(TAG, "❌ Shell 服务获取失败，已达最大重试次数");
-            return;
-        }
-
-        shellRetryCount++;
-        Log.d(TAG, "🔄 尝试获取 Shell 服务 (" + shellRetryCount + "/" + MAX_SHELL_RETRIES + ")");
-
-        try {
-            IBinder binder = Shizuku.getBinder();
-            if (binder == null) {
-                Log.w(TAG, "Binder 为空，延迟重试...");
-                mainHandler.postDelayed(() -> initShellServiceWithRetry(), 500);
-                return;
-            }
-
-            shellServiceBinder = SystemServiceHelper.getSystemService("shell");
-            if (shellServiceBinder != null) {
-                Log.d(TAG, "✅ Shell 服务已获取");
-                shellRetryCount = 0;
-                return;
-            }
-
-            // 反射尝试
-            try {
-                Method getServiceMethod = binder.getClass().getMethod("getService", String.class);
-                getServiceMethod.setAccessible(true);
-                IBinder shellBinder = (IBinder) getServiceMethod.invoke(binder, "shell");
-                if (shellBinder != null) {
-                    shellServiceBinder = shellBinder;
-                    Log.d(TAG, "✅ Shell 服务已获取 (通过反射)");
-                    shellRetryCount = 0;
-                    return;
-                }
-            } catch (Exception e) {
-                Log.d(TAG, "反射获取 Shell 服务失败: " + e.getMessage());
-            }
-
-            Log.w(TAG, "⚠️ Shell 服务获取失败，延迟重试...");
-            mainHandler.postDelayed(() -> initShellServiceWithRetry(), 500);
-
-        } catch (Exception e) {
-            Log.e(TAG, "获取 Shell 服务异常", e);
-            mainHandler.postDelayed(() -> initShellServiceWithRetry(), 500);
-        }
-    }
-
-    // ==================== 执行命令（仅 Shizuku） ====================
+    // ==================== 执行命令 ====================
     public static String executeCommand(String command) {
-        if (!isShellServiceReady()) {
-            Log.w(TAG, "Shell 服务未就绪");
+        if (command == null || command.isEmpty()) return "";
+        if (!canUseHighPrivilege()) {
+            Log.w(TAG, "Shizuku 不可用或未授权，跳过");
             return "";
         }
 
+        Process process = null;
         try {
-            Method method = shellServiceBinder.getClass().getDeclaredMethod(
-                    "execCommand",
-                    String.class,
-                    String[].class,
-                    String.class
-            );
-            method.setAccessible(true);
-            Object[] result = (Object[]) method.invoke(shellServiceBinder, command, new String[0], null);
-            if (result != null && result.length > 0) {
-                return result[0] != null ? result[0].toString() : "";
+            process = newProcess(new String[]{"sh", "-c", command});
+            String stdout = readAll(process.getInputStream());
+            String stderr = readAll(process.getErrorStream());
+
+            boolean finished = process.waitFor(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (!finished) {
+                process.destroy();
+                Log.w(TAG, "命令执行超时: " + command);
             }
-        } catch (Exception e) {
-            Log.e(TAG, "Shizuku 执行失败", e);
+            if (!stderr.isEmpty()) {
+                Log.d(TAG, "stderr: " + stderr.trim());
+            }
+            return stdout.trim();
+        } catch (Throwable e) {
+            Log.e(TAG, "Shizuku 执行失败: " + command, e);
+            return "";
+        } finally {
+            if (process != null) {
+                try {
+                    process.destroy();
+                } catch (Exception ignored) {
+                }
+            }
         }
-        return "";
     }
 
-    // ==================== 状态检查 ====================
+    /**
+     * Shizuku 13.x 把 newProcess 声明为 private（仅内部使用），
+     * 这里通过反射调用，避免依赖不存在的公开 API。
+     */
+    private static ShizukuRemoteProcess newProcess(String[] command) throws Exception {
+        java.lang.reflect.Method method = Shizuku.class.getDeclaredMethod(
+                "newProcess", String[].class, String[].class, String.class);
+        method.setAccessible(true);
+        try {
+            return (ShizukuRemoteProcess) method.invoke(null, command, null, null);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            throw cause instanceof Exception ? (Exception) cause : e;
+        }
+    }
+
+    private static String readAll(InputStream input) {
+        if (input == null) return "";
+        StringBuilder builder = new StringBuilder();
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(input, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                builder.append(line).append('\n');
+            }
+        } catch (IOException e) {
+            Log.w(TAG, "读取输出失败: " + e.getMessage());
+        }
+        return builder.toString();
+    }
+
+    // ==================== 状态 ====================
     public static boolean isAvailable() {
-        try { return Shizuku.pingBinder(); } catch (Exception e) { return false; }
+        try {
+            return Shizuku.pingBinder();
+        } catch (Throwable e) {
+            return false;
+        }
     }
 
     public static boolean isGranted() {
-        try { return Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED; } catch (Exception e) { return false; }
+        try {
+            return Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable e) {
+            return false;
+        }
     }
 
     public static boolean canUseHighPrivilege() {
-        return isAvailable() && isGranted() && !Shizuku.isPreV11();
+        try {
+            return isAvailable() && isGranted() && !Shizuku.isPreV11();
+        } catch (Throwable e) {
+            return false;
+        }
     }
 
+    /** 兼容旧调用：现在“就绪”等价于“可执行命令”。 */
     public static boolean isShellServiceReady() {
-        return shellServiceBinder != null;
+        return canUseHighPrivilege();
     }
 
     public static String getStatus() {
-        return "Shizuku: " + (isAvailable() ? "✅" : "❌") +
-                " | 权限: " + (isGranted() ? "✅" : "❌") +
-                " | Shell: " + (isShellServiceReady() ? "✅" : "❌");
+        return "Shizuku: " + (isAvailable() ? "可用" : "未启动")
+                + " | 权限: " + (isGranted() ? "已授权" : "未授权");
     }
 
     // ==================== 权限请求 ====================
     public static void requestPermission(OnResultCallback callback) {
-        if (Shizuku.isPreV11() || !isAvailable()) {
-            if (callback != null) callback.onResult(false);
-            return;
-        }
-        if (isGranted()) {
-            if (callback != null) callback.onResult(true);
-            shellRetryCount = 0;
-            mainHandler.postDelayed(() -> initShellServiceWithRetry(), 300);
-            return;
-        }
+        try {
+            if (!isAvailable() || Shizuku.isPreV11()) {
+                if (callback != null) callback.onResult(false);
+                return;
+            }
+            if (isGranted()) {
+                if (callback != null) callback.onResult(true);
+                return;
+            }
 
-        final Shizuku.OnRequestPermissionResultListener[] listenerHolder = new Shizuku.OnRequestPermissionResultListener[1];
-        listenerHolder[0] = (requestCode, grantResult) -> {
-            if (requestCode == PERMISSION_REQUEST_CODE) {
+            final Shizuku.OnRequestPermissionResultListener listener = (requestCode, grantResult) -> {
+                if (requestCode != PERMISSION_REQUEST_CODE) return;
                 boolean granted = grantResult == PackageManager.PERMISSION_GRANTED;
                 if (callback != null) callback.onResult(granted);
-                try { Shizuku.removeRequestPermissionResultListener(listenerHolder[0]); } catch (Exception ignored) {}
-                if (granted) {
-                    shellRetryCount = 0;
-                    mainHandler.postDelayed(() -> initShellServiceWithRetry(), 500);
-                }
-            }
-        };
-
-        try {
-            Shizuku.addRequestPermissionResultListener(listenerHolder[0]);
+            };
+            Shizuku.addRequestPermissionResultListener(listener);
             Shizuku.requestPermission(PERMISSION_REQUEST_CODE);
-        } catch (Exception e) {
-            Log.e(TAG, "❌ 请求权限异常", e);
-            try { Shizuku.removeRequestPermissionResultListener(listenerHolder[0]); } catch (Exception ignored) {}
+            // Shizuku 13 起支持一次性监听，这里延迟移除避免泄漏
+            mainHandler.postDelayed(() -> {
+                try {
+                    Shizuku.removeRequestPermissionResultListener(listener);
+                } catch (Throwable ignored) {
+                }
+            }, 60_000);
+        } catch (Throwable e) {
+            Log.e(TAG, "请求权限失败", e);
             if (callback != null) callback.onResult(false);
         }
     }
 
-    // ==================== 快捷方法 ====================
+    // ==================== 工具方法（纯 Java 实现，不依赖 shell 命令） ====================
     public static boolean pingHost(String ip) {
-        String result = executeCommand("ping -c 1 -W 1 " + ip + " 2>/dev/null && echo alive");
-        return result.contains("alive") || result.contains("1 received");
+        return probePort(ip, Protocol.TCP_PORT, 400);
     }
 
     public static boolean checkPort(String ip, int port) {
-        String result = executeCommand("timeout 1 bash -c \"echo >/dev/tcp/" + ip + "/" + port + "\" 2>/dev/null && echo open");
-        return result.contains("open");
+        return probePort(ip, port, 400);
+    }
+
+    private static boolean probePort(String ip, int port, int timeoutMs) {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(ip, port), timeoutMs);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     public interface OnResultCallback {
