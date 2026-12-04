@@ -363,7 +363,18 @@ public sealed class IdentityService : IDisposable
                     NewLine = "\n"
                 };
 
-                var line = await reader.ReadLineAsync().ConfigureAwait(false);
+                string? line;
+                try
+                {
+                    line = await reader.ReadLineAsync()
+                        .WaitAsync(TimeSpan.FromSeconds(8))
+                        .ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    return;
+                }
+
                 if (string.IsNullOrWhiteSpace(line)) return;
                 var text = line.Trim();
 

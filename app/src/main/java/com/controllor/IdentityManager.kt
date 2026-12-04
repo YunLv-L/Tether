@@ -359,7 +359,7 @@ class IdentityManager(private val context: Context) {
                     session.reader.readLine()
                 } catch (_: SocketTimeoutException) {
                     // 长时间无数据：主动 ping 一次探活
-                    writeLine(session.writer, "PING")
+                    session.send("PING")
                     null
                 }
                 if (line == null) {
@@ -371,7 +371,7 @@ class IdentityManager(private val context: Context) {
                 session.touch()
                 when {
                     text.startsWith("PONG") -> Unit
-                    text.startsWith("PING") -> writeLine(session.writer, "PONG|$deviceName|$machineCode")
+                    text.startsWith("PING") -> session.send("PONG|$deviceName|$machineCode")
                     else -> Log.d(TAG, "会话消息: $text")
                 }
             }
@@ -411,7 +411,7 @@ class IdentityManager(private val context: Context) {
                     changed = true
                 } else {
                     try {
-                        writeLine(session.writer, "PING")
+                        session.send("PING")
                     } catch (e: Exception) {
                         closeQuietly(session.socket)
                         sessions.remove(session.peer.machineCode)
@@ -633,6 +633,18 @@ class IdentityManager(private val context: Context) {
     ) {
         @Volatile
         var lastSeen: Long = System.currentTimeMillis()
+
+        /** 心跳线程与读线程可能同时写同一个 BufferedWriter，必须串行化。 */
+        fun send(line: String) {
+            synchronized(this) {
+                try {
+                    writer.write(line)
+                    writer.write("\n")
+                    writer.flush()
+                } catch (_: Exception) {
+                }
+            }
+        }
 
         fun touch() {
             lastSeen = System.currentTimeMillis()
