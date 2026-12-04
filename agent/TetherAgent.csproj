@@ -24,11 +24,4 @@
     <ImplicitUsings>disable</ImplicitUsings>
   </PropertyGroup>
 
-  <ItemGroup>
-    <!-- Roboto 字体随生成目录输出（与 MaterialDesignTheme 的字体族匹配） -->
-    <None Include="build\Resources\Roboto\*.ttf"
-          Link="Resources\Roboto\%(Filename)%(Extension)"
-          CopyToOutputDirectory="PreserveNewest" />
-  </ItemGroup>
-
 </Project>

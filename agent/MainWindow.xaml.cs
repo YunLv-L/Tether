@@ -2,7 +2,6 @@ using System;
 using System.Collections.ObjectModel;
 using System.Linq;
 using System.Windows;
-using System.Windows.Media;
 using TetherAgent.Models;
 using TetherAgent.Services;
 using WinForms = System.Windows.Forms;
@@ -114,9 +113,6 @@ public partial class MainWindow : Window
         StatusText.Text = online
             ? $"已连接 {_identity.OnlineCount} 台设备"
             : "服务运行中，等待手机连接";
-        StatusText.Foreground = online
-            ? (Brush)FindResource("SuccessBrush")
-            : (Brush)FindResource("WarningBrush");
         EmptyStateText.Visibility = _devices.Count == 0
             ? Visibility.Visible
             : Visibility.Collapsed;
@@ -159,15 +155,6 @@ public partial class MainWindow : Window
     // ================================================================
     //  按钮
     // ================================================================
-    private void MinimizeButton_Click(object sender, RoutedEventArgs e)
-    {
-        Hide();
-        WindowState = WindowState.Minimized;
-        OnLog("已最小化到托盘，双击托盘图标可恢复");
-    }
-
-    private void CloseButton_Click(object sender, RoutedEventArgs e) => ExitApplication();
-
     private void ScanButton_Click(object sender, RoutedEventArgs e)
     {
         _identity.BroadcastDiscovery();

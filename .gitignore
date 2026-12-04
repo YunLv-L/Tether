@@ -37,3 +37,6 @@ google-services.json
 **/bin/
 **/obj/
 publish/
+
+# Windows 发布产物
+*.exe
